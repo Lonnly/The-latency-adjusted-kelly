@@ -1,0 +1,397 @@
+Import numpy as np
+import matplotlib.pyplot as plt
+import yfinance as yf
+
+import pandas as pd
+
+import requests  
+
+import time      
+
+import csv
+
+import random
+
+
+
+# --- 0. REPRODUCIBILITY ---
+
+# Master seed ensures exact replication of the Monte Carlo paths for academic review
+
+np.random.seed(42)
+
+random.seed(42)
+
+
+
+def fetch_exchange_latency_and_spread(symbol="BTCUSDT"):
+
+    url = f"https://api.binance.com/api/v3/depth?symbol={symbol}&limit=5"
+
+    start_time = time.time()
+
+    try:
+
+        response = requests.get(url, timeout=5)
+
+        end_time = time.time()
+
+        latency_seconds = end_time - start_time
+
+        if response.status_code == 200:
+
+            return latency_seconds
+
+        return None
+
+    except Exception:
+
+        return None
+
+
+
+def fetch_historical_regime(ticker="BTC-USD", start_date="2021-01-01", end_date="2026-01-01", is_crypto=True):
+
+    try:
+
+        data = yf.download(ticker, start=start_date, end=end_date, progress=False)
+
+        data['Log_Returns'] = np.log(data['Close'] / data['Close'].shift(1))
+
+        days_per_year = 365 if is_crypto else 252
+
+        daily_mu = data['Log_Returns'].mean()
+
+        daily_sigma = data['Log_Returns'].std()
+
+        annual_mu = daily_mu * days_per_year
+
+        annual_sigma = daily_sigma * np.sqrt(days_per_year)
+
+        return annual_mu, annual_sigma
+
+    except Exception:
+
+        return None, None
+
+
+
+# --- 1. EMPIRICAL DATA INTEGRATION ---
+
+fetched_mu, fetched_sigma = fetch_historical_regime(ticker="BTC-USD")
+
+fetched_latency = fetch_exchange_latency_and_spread(symbol="BTCUSDT")
+
+
+
+# Fallbacks synchronized exactly with the parameters stated in the research paper
+
+mu_annual = fetched_mu if fetched_mu is not None else 0.2183
+
+sigma_annual = fetched_sigma if fetched_sigma is not None else 0.5842
+
+actual_latency = 0.6731 
+
+#in the previous parts this calculated by getting avarage fetch time for each test time the latency adjusted accorindgly
+
+
+
+# --- 2. HFT DIMENSIONLESS SCALING ---
+
+hft_holding_period_sec = 3.5  
+
+dimensionless_tau_mean = actual_latency / hft_holding_period_sec
+
+lambda_dimensionless = 1.0 / dimensionless_tau_mean
+
+
+
+print("\n-------------------------------------------------------")
+
+print("HFT SIMULATION PARAMETERS")
+
+print(f"Annual Drift (mu):      {mu_annual:.4f}")
+
+print(f"Annual Volatility:      {sigma_annual:.4f}")
+
+print(f"Execution Latency:      {actual_latency:.4f} sec")
+
+print(f"Holding Period:         {hft_holding_period_sec:.4f} sec")
+
+print(f"Dimensionless Lambda:   {lambda_dimensionless:.4f}")
+
+print("-------------------------------------------------------\n")
+
+
+
+# --- 3. SIMULATION MATRICES ---
+
+paths = 200000  # Aligned with N=200,000 stated in the paper
+
+steps = 2520
+
+DT_perday = 1.0 / 252
+
+
+
+mu_step = mu_annual * DT_perday
+
+sigma_step = sigma_annual * np.sqrt(DT_perday)
+
+practical_ruin = np.log(0.1)
+
+
+
+# CRN Matrices: Pre-computing ensures every strategy faces the exact same market conditions
+
+z_matrix = np.random.normal(0, 1, (paths, steps))
+
+tau_matrix = np.random.exponential(scale=dimensionless_tau_mean, size=(paths, steps))
+
+z_tau_matrix = np.random.normal(0, 1, (paths, steps))
+
+
+
+def runtrajectorycrn(f, z_grid, tau_grid, z_tau_grid):
+
+    log_wealth = np.zeros(paths)
+
+    ruin_flags = np.zeros(paths, dtype=bool)
+
+    trajectory = np.zeros(steps + 1)
+
+    trajectory[0] = 0
+
+    
+
+    for i in range(steps):
+
+        z_current = z_grid[:, i]
+
+        tau_current = tau_grid[:, i]
+
+        z_tau_current = z_tau_grid[:, i]
+
+
+
+        unpenalized_growth = (f * mu_step - 0.5 * (f**2) * (sigma_step**2)) + (f * sigma_step * z_current)
+
+        
+
+        latency_variance_drag = 0.5 * (f**2) * (sigma_step**2) * tau_current
+
+        latency_volatility_shock = f * sigma_step * np.sqrt(tau_current) * z_tau_current
+
+        
+
+        latency_penalty = latency_variance_drag - latency_volatility_shock
+
+        step_growth = unpenalized_growth - latency_penalty
+
+        
+
+        activePaths = ~ruin_flags
+
+        log_wealth[activePaths] += step_growth[activePaths]
+
+        
+
+        new_ruins = log_wealth < practical_ruin
+
+        log_wealth[new_ruins] = practical_ruin
+
+        ruin_flags = ruin_flags | new_ruins
+
+
+
+        trajectory[i+1] = np.mean(log_wealth)
+
+        
+
+    return np.exp(log_wealth), np.mean(log_wealth)/steps, np.mean(ruin_flags), np.exp(trajectory)
+
+
+
+# --- 4. CALCULATING FRACTIONS ---
+
+f_full = mu_step / (sigma_step**2)
+
+f_dyn = (mu_step / (sigma_step**2)) * (lambda_dimensionless / (lambda_dimensionless + 1.0))
+
+f_halfy = f_full / 2
+
+f_fixed = 0.1
+
+
+
+# --- 4.5 HSIEH ET AL. BOUND (2019) ---
+
+# Estimates worst-case 3-sigma price jump over the sub-second latency period
+
+latency_years = actual_latency / (365.0 * 24.0 * 3600.0)
+
+X_max = np.exp((mu_annual - 0.5 * sigma_annual**2) * latency_years + 3.0 * sigma_annual * np.sqrt(latency_years)) - 1.0
+
+f_hsieh = min(f_full, 1.0 / (1.0 + X_max))
+
+
+
+strategies = {
+
+    "K*_dynamic": f_dyn,
+
+    "Full Kelly": f_full,
+
+    "Hsieh K*": f_hsieh,
+
+    "Half Kelly": f_halfy,
+
+    "Fixed Stake": f_fixed
+
+}
+
+
+
+trajectories_plot = {}
+
+results_data = {} 
+
+
+
+print(f"{'Strategy':<15} | {'Fraction':<10} | {'Ruin %':<8} | {'Avg Log Growth'}")
+
+print("-" * 55)
+
+
+
+for name, f in strategies.items():
+
+    _, avg_log, ruin, traj = runtrajectorycrn(f, z_matrix, tau_matrix, z_tau_matrix)
+
+    trajectories_plot[name] = traj
+
+    results_data[name] = {"fraction": f, "ruin": ruin, "avg_log": avg_log} 
+
+    print(f"{name:<15} | {f:<10.5f} | {ruin*100:<8.2f} | {avg_log:.8f}")
+
+
+
+# --- 5. GRAPHING ---
+
+plt.figure(figsize=(10, 6))
+
+time_axis = np.arange(steps + 1)
+
+
+
+for name, path in trajectories_plot.items():
+
+    lw = 2.5 if name == "K*_dynamic" else 1.5
+
+    ls = '-' if name == "K*_dynamic" else '--'
+
+    plt.plot(time_axis, path, label=f"{name} (f={strategies[name]:.3f})", lw=lw, ls=ls)
+
+
+
+plt.yscale('log')
+
+plt.title('HFT Capital Trajectories under Stochastic Execution Latency (10-Year Simulation)')
+
+plt.xlabel('Trading Days (Aggregated HFT Cycles)')
+
+plt.ylabel('Simulated Bankroll (Log Scale)')
+
+plt.legend()
+
+plt.grid(True, which="both", ls="--", alpha=0.5)
+
+plt.tight_layout()
+
+
+
+# --- 6. EXPORTING ---
+
+plt.savefig("trajectories_plot.png", dpi=300)
+
+with open("results.csv", "w", newline="") as f:
+
+    writer = csv.writer(f)
+
+    writer.writerow(["Strategy", "Fraction", "Ruin_Probability", "Avg_Log_Growth_Per_Step"])
+
+    for name, data in results_data.items():
+
+        writer.writerow([name, data["fraction"], data["ruin"], data["avg_log"]])
+
+
+
+with open("sensitivity.csv", "w", newline="") as f:
+
+    writer = csv.writer(f)
+
+    writer.writerow(["Lambda_Ratio", "K_dynamic", "Full_Kelly", "Exposure_Ratio"])
+
+    lambdas_to_test = [0.25, 0.5, 1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 100]
+
+    for lam in lambdas_to_test:
+
+        kd = (mu_step / (sigma_step**2)) * (lam / (lam + 1.0))
+
+        writer.writerow([lam, kd, f_full, kd/f_full])
+
+plt.show()
+
+
+
+# 2. Generate and plot the Sensitivity Analysis Chart
+
+# Reusing the lambda ratios from your CSV export section
+
+lambdas_to_test = [0.25, 0.5, 1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 100]
+
+
+
+# Calculate K*_dynamic for each lambda ratio
+
+k_dynamic_vals = [(mu_step / (sigma_step**2)) * (lam / (lam + 1.0)) for lam in lambdas_to_test]
+
+
+
+# Create a new figure for the sensitivity chart
+
+plt.figure(figsize=(10, 6))
+
+plt.plot(lambdas_to_test, k_dynamic_vals, label="K*_dynamic Exposure", marker='o', linestyle='-', color='blue')
+
+
+
+# Plot the Traditional Full Kelly as a constant horizontal line for comparison
+
+plt.axhline(y=f_full, color='red', linestyle='--', label="Traditional Full Kelly")
+
+
+
+# Formatting the chart
+
+plt.xscale('log') # A logarithmic scale is best to show the wide range of execution intensities
+
+plt.title('Sensitivity Analysis of Execution Intensity on Kelly Fraction')
+
+plt.xlabel('Dimensionless Execution Intensity (Lambda_dim)')
+
+plt.ylabel('Strategy Fraction (f)')
+
+plt.legend()
+
+plt.grid(True, which="both", ls="--", alpha=0.5)
+
+
+
+# Export the sensitivity chart and display it
+
+plt.savefig("sensitivity_plot.png", dpi=300)
+
+plt.show()
+
+print("\nSimulation complete. Data exported successfully.")
